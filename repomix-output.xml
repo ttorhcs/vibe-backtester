@@ -1,0 +1,422 @@
+This file is a merged representation of a subset of the codebase, containing files not matching ignore patterns, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching these patterns are excluded: readme.md
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+.env_sample
+app.py
+data.py
+logic.py
+model.py
+requirements.txt
+test.py
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path=".env_sample">
+GRAPHQL_USER=gql-user
+GRAPHQL_PASS=pass
+GRAPHQL_ENDPOINT=https://pgql.futtatjuk.hu/graphql
+</file>
+
+<file path="app.py">
+import datetime
+from data import get_candles
+from model import Timeframe
+from logic import calculate_sma, generate_crossover_signals_from_arrays, evaluate_signal
+
+
+if __name__ == "__main__":
+    print("hello world")
+</file>
+
+<file path="data.py">
+import os
+from dotenv import load_dotenv
+import requests
+import base64
+import datetime
+from typing import List, Dict
+
+from model import Candle, CandleSerie, Timeframe
+
+
+def _get_auth_headers() -> Dict[str, str]:
+    """
+    Build HTTP headers with Basic Authentication for GraphQL.
+    """
+    
+    # get the credentials from environment variables or configuration
+    if not os.getenv("GRAPHQL_USER") or not os.getenv("GRAPHQL_PASS"):
+        load_dotenv()
+    
+    GRAPHQL_USER = os.getenv("GRAPHQL_USER")
+    GRAPHQL_PASS = os.getenv("GRAPHQL_PASS")
+    
+    if GRAPHQL_USER and GRAPHQL_PASS:
+        token = f"{GRAPHQL_USER}:{GRAPHQL_PASS}"
+        encoded = base64.b64encode(token.encode("utf-8")).decode("utf-8")
+        return {
+            "Authorization": f"Basic {encoded}",
+            "Content-Type": "application/json"
+        }
+    else:
+        return {"Content-Type": "application/json"}
+
+
+def get_candles(symbol: str, first: int, timeframe: Timeframe, end_time: datetime.datetime) -> CandleSerie:
+    """
+    Fetch candle data from an authenticated GraphQL server.
+
+    Args:
+        symbol (str): Asset symbol (e.g., 'BTCUSD').
+        last (int): Number of candles to fetch.
+        timeframe (str): Timeframe (e.g., 'Minute', 'Hour').
+        end_time (datetime): End time for candle query.
+
+    Returns:
+        List of dicts containing OHLCV candle data.
+    """
+    
+    # fn_name = f"allCandle{timeframe}S"
+    fn_name = f"allCandle{timeframe}S"
+
+    query = f"""
+    query allCandle($symbol: String = "", $first: Int = 10, $endDate: Datetime = "") {{
+      {fn_name}(
+        orderBy: INTERVAL_TO_DESC
+        first: $first
+        filter: {{symbol: {{equalTo: $symbol}}, intervalTo: {{lessThanOrEqualTo: $endDate}}}}
+      ) {{
+        nodes {{
+          exchange
+          symbol
+          timeframe
+          intervalFrom
+          intervalTo
+          open
+          high
+          low
+          close
+          tradesCount
+          volume
+          isFinal
+        }}
+      }}
+    }}
+    """
+
+    #print(query)
+
+    variables = {
+        "symbol": symbol,
+        "first": first,
+        "endDate": end_time.isoformat()
+    }
+
+    headers = _get_auth_headers()
+
+    GRAPHQL_ENDPOINT = os.getenv("GRAPHQL_ENDPOINT")
+    
+    response = requests.post(
+        GRAPHQL_ENDPOINT,
+        json={"query": query, "variables": variables},
+        headers=headers
+    )
+
+    result = response.json()
+
+    if "errors" in result:
+        raise RuntimeError(f"GraphQL error: {result['errors']}")
+
+    try:
+        candles = result["data"][fn_name]["nodes"]
+        candles = list(reversed(candles))  # oldest to newest
+        
+        candle_objects = [
+            Candle.from_gql_source(candle) for candle in candles
+        ]
+        
+        exchange = candles[0]["exchange"] if candles else "Binance"
+        timeframe = Timeframe.from_string(candles[0]["timeframe"] if candles else "H1")
+        symbol = candles[0]["symbol"] if candles else "BTC-USDT"
+        
+        return CandleSerie(candle_objects, exchange=exchange, timeframe=timeframe, symbol=symbol)
+    except KeyError as e:
+        raise RuntimeError(f"Unexpected GraphQL response: missing key {e}")
+</file>
+
+<file path="logic.py">
+import numpy as np
+
+def calculate_sma(data: np.ndarray, period: int):
+    """Simple Moving Average"""
+    # the data must be 200 more than needed data bc it will be cutted from the beginning
+    if len(data) < 200:
+        raise ValueError(f"Data length {len(data)} is less than the required period {period}.")
+    result = np.full(len(data), np.nan)
+    for i in range(period - 1, len(data)):
+        result[i] = np.mean(data[i - period + 1:i + 1])
+        
+    # cut the first 200 elements
+    return result[200:]
+
+def generate_crossover_signals_from_arrays(ind_1: np.ndarray, ind_2: np.ndarray) -> np.ndarray:
+    """
+    Generate crossover signals from two precomputed moving average arrays.
+
+    Args:
+        ind_1 (np.ndarray): Fast MA array.
+        ind_2 (np.ndarray): Slow MA array.
+
+    Returns:
+        np.ndarray: Signal array of the same length (-1 for short, 1 for long, 0 otherwise).
+    """
+    if len(ind_1) != len(ind_2):
+        raise ValueError("fast_ma and slow_ma must be the same length")
+
+    signal = np.zeros(len(ind_1), dtype=int)
+
+    crossover_up = (ind_1 > ind_2) & (np.roll(ind_1, 1) <= np.roll(ind_2, 1))
+    crossover_down = (ind_1 < ind_2) & (np.roll(ind_1, 1) >= np.roll(ind_2, 1))
+
+    # Avoid false signal at index 0 from roll
+    crossover_up[0] = False
+    crossover_down[0] = False
+
+    signal[crossover_up] = 1
+    signal[crossover_down] = -1
+
+    return signal.astype(np.int8)
+
+def evaluate_signal(opens: np.ndarray, closes: np.ndarray, signals: np.ndarray,) -> np.ndarray:
+    """
+    Vektorizált (FLIP) backtest példa:
+    Csak olyan jelekkel működik, ahol a következő jel mindig ellentétes az előzővel.
+    Például:
+    signals:           [0, 1, -1, 0, 1, 0, -1]
+    shifted_signals:   [0, 0, 1, -1, 0, 1, 0, -1]
+    positions:         [0, 0, 1,  0, 0, 1, 1,  0]
+    """
+
+    # 1. számoljuk ki a hozamokat
+    returns = (closes - opens) / opens
+
+    # 2. a pozíció egy lépéssel a jel után lép érvénybe
+    shifted_signals = np.roll(signals, 1)
+    shifted_signals[0] = 0  # nincs pozíció az első gyertyán
+
+    # 3. forward fill a nullákat
+    position = shifted_signals.copy()
+    mask = position != 0
+    idx = np.where(mask, np.arange(len(position)), 0)
+    np.maximum.accumulate(idx, out=idx)
+    position = position[idx]
+
+    # 4. hozam * pozíció = eredmény
+    pnl = returns * position
+    return pnl
+</file>
+
+<file path="model.py">
+import datetime
+from enum import Enum
+from typing import List
+import numpy as np
+from operator import attrgetter
+
+class Timeframe(Enum):
+    M1 = 1
+    M5 = 5
+    M15 = 15
+    M30 = 30
+    H1 = 60
+    H4 = 240
+    D1 = 1440
+    W1 = 10080
+    MN1 = 43200
+
+    @property
+    def minutes(self) -> int:
+        return self.value
+    
+    # Convert the enum to a string representation
+    def __str__(self) -> str:
+        return self.name
+
+    def from_string(timeframe_str: str) -> "Timeframe":
+        """Convert a string to a Timeframe enum."""
+        try:
+            return Timeframe[timeframe_str.upper()]
+        except KeyError:
+            raise ValueError(f"Invalid timeframe: {timeframe_str}. Must be one of {[t.name for t in Timeframe]}")
+
+
+class Candle:
+    def __init__(
+            self,
+            interval_from: datetime,
+            open: float,
+            high: float,
+            low: float,
+            close: float,
+            volume: float,
+            trades_count: int
+    ):
+        self.interval_from = interval_from
+        self.open = open
+        self.high = high
+        self.low = low
+        self.close = close
+        self.volume = volume
+        self.trades_count = trades_count
+        
+    @staticmethod
+    def from_gql_source(source: dict) -> 'Candle':
+            # Convert ISO format datetime strings to Unix timestamps
+        def iso_to_timestamp(iso_str):
+            dt = datetime.datetime.fromisoformat(iso_str.replace('Z', '+00:00'))
+            return int(dt.timestamp())
+        return Candle(
+            interval_from=iso_to_timestamp(source["intervalFrom"]),
+            open=source["open"],
+            high=source["high"],
+            low=source["low"],
+            close=source["close"],
+            volume=source["volume"],
+            trades_count=source["tradesCount"]
+        )
+
+class CandleSerie:
+    def __init__(
+            self,
+            candles: List[Candle],
+            exchange: str = None,
+            timeframe: Timeframe = None,
+            symbol: str = None
+
+        ):
+        self.candles = candles
+        self.exchange = exchange,
+        self.timeframe = timeframe
+        self.symbol = symbol
+
+
+    def __getitem__(self, index: int) -> Candle:
+        return self.candles[index]
+
+    def __len__(self) -> int:
+        return len(self.candles)
+
+    def get_interval_froms(self) -> np.ndarray:
+        return np.array(list(map(attrgetter("interval_from"), self.candles)))
+
+    def get_opens(self) -> np.ndarray:
+        return np.array(list(map(attrgetter("open"), self.candles)))
+
+    def get_highs(self) -> np.ndarray:
+        return np.array(list(map(attrgetter("high"), self.candles)))
+    
+    def get_lows(self) -> np.ndarray:
+        return np.array(list(map(attrgetter("low"), self.candles)))
+
+    def get_closes(self) -> np.ndarray:
+        return np.array(list(map(attrgetter("close"), self.candles)))
+    
+    def get_volumes(self) -> np.ndarray:
+        return np.array(list(map(attrgetter("volume"), self.candles)))
+    
+    def get_trades_counts(self) -> np.ndarray:
+        return np.array(list(map(attrgetter("trades_count"), self.candles)))
+</file>
+
+<file path="requirements.txt">
+dotenv
+requests
+numpy
+</file>
+
+<file path="test.py">
+import datetime
+from data import get_candles
+from model import Timeframe
+from logic import calculate_sma, generate_crossover_signals_from_arrays, evaluate_signal
+
+
+if __name__ == "__main__":
+    
+    candles = get_candles(
+        symbol="BTCUSDT",
+        timeframe=Timeframe.H1,
+        first=1000,
+        end_time=datetime.datetime.now()
+    )
+    
+    if not candles:
+        print("No candles fetched. Check the .env file and ensure the GraphQL endpoint and user+pwd is set correctly.")
+        exit(1)
+    
+    print(f"Fetched {len(candles)} candles for symbol {candles.symbol} on exchange {candles.exchange} with timeframe {candles.timeframe.name}.")
+    
+    # testing ma-s 
+    opens = candles.get_opens()
+    closes = candles.get_closes()
+    
+    fast_ma = calculate_sma(closes, period=10)
+    slow_ma = calculate_sma(closes, period=20)
+    
+    signals = generate_crossover_signals_from_arrays(fast_ma, slow_ma)
+    
+    print("Fast MA:", fast_ma)
+    print("Slow MA:", slow_ma)
+    print("Signals:", signals)
+    
+    #cut closes and opens to the same length as signals
+    closes = closes[len(closes) - len(signals):]
+    opens = opens[len(opens) - len(signals):]
+    
+    balance = evaluate_signal(opens, closes, signals)
+    print("Balance:", balance)
+</file>
+
+</files>
